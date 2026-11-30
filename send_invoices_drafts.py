@@ -33,6 +33,12 @@ v12 — Optimisations & fiabilité :
   15. Skip PDF verrouillé seulement s'il est plus récent que la source
       (évite d'envoyer la facture du mois précédent)
   16. Barre de progression sur le verrouillage parallèle
+
+v13 — Langue du mail :
+  17. Sujet + corps du mail dans la langue du contrat (colonne "Langue" :
+      français / allemand / anglais). Langue vide ou inconnue → mail trilingue.
+  18. Rapport CSV enrichi : colonne "Langue"
+  19. Lecture des fichiers .xls (ancien format) en plus des .xlsx (xlrd requis)
 """
 
 from pathlib import Path
@@ -72,43 +78,86 @@ TEST_ROWS = 5
 PDF_LOCK_WORKERS = 4
 
 mois = datetime.now().strftime("%m/%Y")
-SUBJECT_TEMPLATE = f"Facture {mois} – Contrat {{contract}}"
 
-BODY_TEMPLATE = """
+# --------------------------- LANGUE DU MAIL (v13) ---------------------------
+# Colonne Excel contenant la langue du contrat (colonne B du fichier)
+LANGUAGE_COL = "Langue"
+
+# Valeurs possibles dans la colonne "Langue" (en minuscules) -> code langue.
+# Ajoute ici toute autre orthographe rencontrée dans l'Excel.
+LANGUAGE_MAP = {
+    "français": "fr", "francais": "fr", "french": "fr", "fr": "fr", "f": "fr",
+    "allemand": "de", "deutsch": "de", "german": "de", "de": "de", "d": "de",
+    "anglais": "en", "english": "en", "en": "en", "e": "en",
+}
+
+SEPARATOR = "\n" + "*" * 122 + "\n"
+
+# {resp} est remplacé par " (email du gestionnaire)" ou par "" s'il est inconnu
+MAIL_TEXTS = {
+    "fr": {
+        "subject": "Facture {mois} – Contrat {contract}",
+        "body": """
 Mail automatique – Ne pas répondre à ce mail
 
 Bonjour,
 
 Nous vous remettons ci-joint notre facture mensuelle.
 
-Vous pouvez contacter directement votre gestionnaire ({responsable}) pour obtenir le mot de passe ou contacter Mme Widmer au 021 310 12 30.
+Vous pouvez contacter directement votre gestionnaire{resp} pour obtenir le mot de passe ou contacter Mme Widmer au 021 310 12 30.
 
 Avec nos meilleures salutations.
-
-**************************************************************************************************************************
-
+""",
+    },
+    "de": {
+        "subject": "Rechnung {mois} – Vertrag {contract}",
+        "body": """
 Automatische Mail - Auf diese Mail nicht antworten
 
 Guten Tag!
 
 Anbei erhalten Sie unsere monatliche Rechnung.
 
-Sie können sich direkt an Ihren Sachbearbeiter ({responsable}) wenden, um das Passwort zu erhalten, oder Frau Widmer unter 021 310 12 30 kontaktieren.
+Sie können sich direkt an Ihren Sachbearbeiter{resp} wenden, um das Passwort zu erhalten, oder Frau Widmer unter 021 310 12 30 kontaktieren.
 
 Freundliche Grüsse
-
-**************************************************************************************************************************
-
+""",
+    },
+    "en": {
+        "subject": "Invoice {mois} – Contract {contract}",
+        "body": """
 Automatic mail - Do not reply to this mail
 
 Hello,
 
 Please find enclosed our monthly invoice.
 
-You can contact your manager ({responsable}) directly to get the password or contact Mrs Widmer on 021 310 12 30.
+You can contact your manager{resp} directly to get the password or contact Mrs Widmer on 021 310 12 30.
 
 Best regards,
-"""
+""",
+    },
+}
+
+# Langue inconnue ou vide -> mail trilingue FR / DE / EN (comme avant)
+MAIL_TEXTS["multi"] = {
+    "subject": MAIL_TEXTS["fr"]["subject"],
+    "body": SEPARATOR.join(MAIL_TEXTS[code]["body"] for code in ("fr", "de", "en")),
+}
+
+
+def detect_language(value: str) -> str:
+    """Convertit la valeur de la colonne Langue en code ('fr', 'de', 'en' ou 'multi')."""
+    return LANGUAGE_MAP.get(value.strip().lower(), "multi")
+
+
+def build_mail(lang: str, contract: str, responsable: str) -> tuple[str, str]:
+    """Renvoie (sujet, corps) du mail dans la langue demandée."""
+    texts = MAIL_TEXTS[lang]
+    resp = f" ({responsable})" if responsable else ""
+    subject = texts["subject"].format(mois=mois, contract=contract)
+    body = texts["body"].format(resp=resp)
+    return subject, body
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
@@ -279,7 +328,8 @@ def load_excel(excel_path: Path, target_col: str, max_scan: int = 20) -> tuple[p
     (celle qui contient target_col) et renvoie (DataFrame, index_ligne_entete).
     Les cellules vides sont remplacées par "" (au lieu de NaN → "nan").
     """
-    raw = pd.read_excel(excel_path, engine="openpyxl", dtype=str, header=None).fillna("")
+    # Pas d'engine imposé : pandas choisit openpyxl pour .xlsx et xlrd pour .xls
+    raw = pd.read_excel(excel_path, dtype=str, header=None).fillna("")
 
     header_row = 0
     for i in range(min(max_scan, len(raw))):
@@ -576,6 +626,14 @@ def main():
     if RESPONSABLE_COL not in df.columns:
         logging.warning("Colonne EMailResponsable absente.")
 
+    if LANGUAGE_COL not in df.columns:
+        logging.warning(f"Colonne '{LANGUAGE_COL}' absente : tous les mails seront trilingues.")
+    else:
+        # Signale les langues non reconnues (→ mail trilingue) pour pouvoir compléter LANGUAGE_MAP
+        unknown = {v for v in df[LANGUAGE_COL] if v.strip() and detect_language(v) == "multi"}
+        if unknown:
+            logging.warning(f"Langues non reconnues (mail trilingue) : {', '.join(sorted(unknown))}")
+
     if test_mode:
         df = df.head(TEST_ROWS)
 
@@ -596,17 +654,18 @@ def main():
         contract = row.get(CONTRACT_COL, "").strip()
         email_facturation = get_email_from_row(row, email_cols)
         responsable_email = row.get(RESPONSABLE_COL, "").strip()
+        lang = detect_language(row.get(LANGUAGE_COL, ""))
 
         if not contract:
-            report_rows.append([contract, "", "SKIPPED", "Contrat manquant", ""])
+            report_rows.append([contract, "", "SKIPPED", "Contrat manquant", "", lang])
             continue
         if not email_facturation:
-            report_rows.append([contract, "", "SKIPPED", "Aucun email (facturation)", ""])
+            report_rows.append([contract, "", "SKIPPED", "Aucun email (facturation)", "", lang])
             continue
 
         pdf_input = find_invoice_pdf(contract, pdf_index)
         if not pdf_input:
-            report_rows.append([contract, email_facturation, "FAILED", "PDF introuvable", ""])
+            report_rows.append([contract, email_facturation, "FAILED", "PDF introuvable", "", lang])
             continue
 
         locked_facture = locked_folder / f"{pdf_input.stem}_locked.pdf"
@@ -618,6 +677,7 @@ def main():
             "contract": contract,
             "email": email_facturation,
             "responsable": responsable_email,
+            "lang": lang,
             "pdf_input": pdf_input,
             "locked_facture": locked_facture,
             "subsidy_input": subsidy_input,
@@ -637,13 +697,14 @@ def main():
     for r in tqdm(valid_rows, desc="Brouillons Outlook"):
         contract      = r["contract"]
         email         = r["email"]
-        responsable   = r["responsable"] or "votre gestionnaire"
+        responsable   = r["responsable"]
+        lang          = r["lang"]
         res           = lock_results.get(contract, {})
 
         # Vérification verrouillage facture
         fac_ok, fac_err, locked_facture = res.get("facture") or (False, "Résultat manquant", None)
         if not fac_ok:
-            report_rows.append([contract, email, "FAILED_LOCK", fac_err, ""])
+            report_rows.append([contract, email, "FAILED_LOCK", fac_err, "", lang])
             continue
 
         # Vérification verrouillage subside (non bloquant)
@@ -658,9 +719,8 @@ def main():
             else:
                 logging.warning(f"Échec verrouillage subside {contract} : {sub_err}")
 
-        # Construction du mail
-        body = BODY_TEMPLATE.format(responsable=responsable)
-        subject = SUBJECT_TEMPLATE.format(contract=contract)
+        # Construction du mail dans la langue du contrat (v13)
+        subject, body = build_mail(lang, contract, responsable)
         attachment_paths = [locked_facture]
         if locked_subsidy:
             attachment_paths.append(locked_subsidy)
@@ -677,21 +737,22 @@ def main():
         )
 
         if not ok_mail:
-            report_rows.append([contract, email, "FAILED_MAIL", info, subside_statut])
+            report_rows.append([contract, email, "FAILED_MAIL", info, subside_statut, lang])
             continue
 
         success += 1
         report_rows.append([
             contract, email, "OK",
-            f"{responsable} | {info or 'Store OK'}",
-            subside_statut
+            f"{responsable or 'gestionnaire inconnu'} | {info or 'Store OK'}",
+            subside_statut,
+            lang
         ])
 
     # Rapport CSV
     report_path = excel_file.parent / f"rapport_envoi_factures_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     with open(report_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Contrat", "Email Facturation", "Statut", "Info", "Subside"])
+        writer.writerow(["Contrat", "Email Facturation", "Statut", "Info", "Subside", "Langue"])
         writer.writerows(report_rows)
 
     elapsed = datetime.now() - start_time
