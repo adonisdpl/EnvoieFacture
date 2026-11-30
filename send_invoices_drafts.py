@@ -39,6 +39,14 @@ v13 — Langue du mail :
       français / allemand / anglais). Langue vide ou inconnue → mail trilingue.
   18. Rapport CSV enrichi : colonne "Langue"
   19. Lecture des fichiers .xls (ancien format) en plus des .xlsx (xlrd requis)
+
+v14 — Document supplémentaire (optionnel) :
+  20. Pop-up : "Y a-t-il un document supplémentaire à joindre ?" puis choix du
+      dossier. Les fichiers sont reconnus par leur préfixe de langue :
+      FR_..., DE_..., EN_... → le document de la langue du contrat est joint.
+      Mail trilingue (langue inconnue) → les 3 versions sont jointes.
+  21. Pièce jointe non verrouillée (document public), jamais supprimée
+  22. Rapport CSV enrichi : colonne "Document" (OUI / NON)
 """
 
 from pathlib import Path
@@ -211,6 +219,35 @@ def ask_subsidy_folder() -> Path | None:
     try:
         folder = filedialog.askdirectory(
             title="Sélectionner le dossier contenant les PDFs de subsides (FG ...)"
+        )
+    finally:
+        root_folder.destroy()
+
+    return Path(folder) if folder else None
+
+
+def ask_extra_docs_folder() -> Path | None:
+    """v14 — Demande s'il y a un document supplémentaire et le dossier qui le contient."""
+    root_confirm = tk.Tk()
+    root_confirm.withdraw()
+    try:
+        confirm = messagebox.askyesno(
+            title="Document supplémentaire",
+            message="Y a-t-il un document supplémentaire à joindre ce mois-ci ?\n\n"
+                    "(fichiers nommés FR_..., DE_..., EN_... dans un même dossier)"
+        )
+    finally:
+        root_confirm.destroy()
+
+    if not confirm:
+        logging.info("Pas de document supplémentaire ce mois-ci.")
+        return None
+
+    root_folder = tk.Tk()
+    root_folder.withdraw()
+    try:
+        folder = filedialog.askdirectory(
+            title="Sélectionner le dossier du document supplémentaire (FR_ / DE_ / EN_)"
         )
     finally:
         root_folder.destroy()
@@ -446,6 +483,45 @@ def find_subsidy_pdf(contract: str, subsidy_index: dict[str, Path]) -> Path | No
 
 
 # ---------------------------------------------------------
+# v14 — Document supplémentaire par langue
+# ---------------------------------------------------------
+
+EXTRA_DOC_PREFIX = re.compile(r"^(FR|DE|EN)[_\- ]", re.IGNORECASE)
+
+
+def index_extra_docs(folder: Path) -> dict[str, list[Path]]:
+    """
+    Classe les fichiers du dossier par langue grâce à leur préfixe :
+    "FR_Chiffres_cles.pdf" -> "fr", "DE_Kennzahlen.pdf" -> "de", ...
+    Plusieurs fichiers par langue sont possibles (tous seront joints).
+    """
+    docs = {"fr": [], "de": [], "en": []}
+    for p in sorted(folder.iterdir()):
+        if not p.is_file() or p.name.startswith("~$"):   # ~$ = fichier temporaire Office
+            continue
+        match = EXTRA_DOC_PREFIX.match(p.name)
+        if match:
+            docs[match.group(1).lower()].append(p)
+        else:
+            logging.warning(f"Document ignoré (pas de préfixe FR_/DE_/EN_) : {p.name}")
+
+    for lang, files in docs.items():
+        if files:
+            logging.info(f"Document supplémentaire {lang.upper()} : {', '.join(f.name for f in files)}")
+        else:
+            logging.warning(f"Aucun document supplémentaire {lang.upper()} : "
+                            f"les contrats en {lang.upper()} n'en recevront pas.")
+    return docs
+
+
+def extra_docs_for(lang: str, extra_docs: dict[str, list[Path]]) -> list[Path]:
+    """Documents à joindre selon la langue ; mail trilingue -> toutes les versions."""
+    if lang == "multi":
+        return [p for code in ("fr", "de", "en") for p in extra_docs.get(code, [])]
+    return extra_docs.get(lang, [])
+
+
+# ---------------------------------------------------------
 # v11 — OPT 9 : Verrouillage PDF parallèle
 # ---------------------------------------------------------
 
@@ -608,6 +684,10 @@ def main():
     else:
         logging.info("Aucun dossier de subsides — mails sans subside.")
 
+    # v14 — Document supplémentaire (optionnel)
+    extra_docs_folder = ask_extra_docs_folder()
+    extra_docs = index_extra_docs(extra_docs_folder) if extra_docs_folder else {}
+
     locked_folder = pdf_folder / "Factures_Locked"
     locked_folder.mkdir(parents=True, exist_ok=True)
 
@@ -657,15 +737,15 @@ def main():
         lang = detect_language(row.get(LANGUAGE_COL, ""))
 
         if not contract:
-            report_rows.append([contract, "", "SKIPPED", "Contrat manquant", "", lang])
+            report_rows.append([contract, "", "SKIPPED", "Contrat manquant", "", lang, ""])
             continue
         if not email_facturation:
-            report_rows.append([contract, "", "SKIPPED", "Aucun email (facturation)", "", lang])
+            report_rows.append([contract, "", "SKIPPED", "Aucun email (facturation)", "", lang, ""])
             continue
 
         pdf_input = find_invoice_pdf(contract, pdf_index)
         if not pdf_input:
-            report_rows.append([contract, email_facturation, "FAILED", "PDF introuvable", "", lang])
+            report_rows.append([contract, email_facturation, "FAILED", "PDF introuvable", "", lang, ""])
             continue
 
         locked_facture = locked_folder / f"{pdf_input.stem}_locked.pdf"
@@ -704,7 +784,7 @@ def main():
         # Vérification verrouillage facture
         fac_ok, fac_err, locked_facture = res.get("facture") or (False, "Résultat manquant", None)
         if not fac_ok:
-            report_rows.append([contract, email, "FAILED_LOCK", fac_err, "", lang])
+            report_rows.append([contract, email, "FAILED_LOCK", fac_err, "", lang, ""])
             continue
 
         # Vérification verrouillage subside (non bloquant)
@@ -721,9 +801,14 @@ def main():
 
         # Construction du mail dans la langue du contrat (v13)
         subject, body = build_mail(lang, contract, responsable)
-        attachment_paths = [locked_facture]
+        locked_attachments = [locked_facture]
         if locked_subsidy:
-            attachment_paths.append(locked_subsidy)
+            locked_attachments.append(locked_subsidy)
+
+        # v14 — document supplémentaire dans la langue du contrat (non verrouillé)
+        contract_extra_docs = extra_docs_for(lang, extra_docs)
+        document_statut = "OUI" if contract_extra_docs else "NON"
+        attachment_paths = locked_attachments + contract_extra_docs
 
         ok_mail, info = create_outlook_draft_in_store(
             outlook=outlook,
@@ -733,11 +818,11 @@ def main():
             attachment_paths=attachment_paths,
             drafts_folder=drafts_folder,
             smtp=smtp,
-            locked_paths=list(attachment_paths)
+            locked_paths=locked_attachments
         )
 
         if not ok_mail:
-            report_rows.append([contract, email, "FAILED_MAIL", info, subside_statut, lang])
+            report_rows.append([contract, email, "FAILED_MAIL", info, subside_statut, lang, document_statut])
             continue
 
         success += 1
@@ -745,14 +830,15 @@ def main():
             contract, email, "OK",
             f"{responsable or 'gestionnaire inconnu'} | {info or 'Store OK'}",
             subside_statut,
-            lang
+            lang,
+            document_statut
         ])
 
     # Rapport CSV
     report_path = excel_file.parent / f"rapport_envoi_factures_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     with open(report_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Contrat", "Email Facturation", "Statut", "Info", "Subside", "Langue"])
+        writer.writerow(["Contrat", "Email Facturation", "Statut", "Info", "Subside", "Langue", "Document"])
         writer.writerows(report_rows)
 
     elapsed = datetime.now() - start_time
