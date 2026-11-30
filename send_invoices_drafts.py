@@ -704,4 +704,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Pause en fin d'exécution (succès, sys.exit ou plantage) pour que la
+    # console de l'exécutable ne se ferme pas avant qu'on ait lu les messages.
+    try:
+        main()
+    except SystemExit:
+        pass  # sys.exit(...) : le message d'erreur a déjà été loggé
+    except Exception:
+        logging.exception("Erreur inattendue")
+    finally:
+        input("\nAppuyez sur Entrée pour fermer...")
